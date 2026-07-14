@@ -11,59 +11,66 @@ const SERVICES = [
   {
     key: "openai",
     name: "OpenAI / ChatGPT",
-    url: "https://chatgpt.com/cdn-cgi/trace",
-    parse: (body) => {
-      const loc = matchLine(body, "loc");
-      return loc ? `Cloudflare LOC ${loc}` : "";
-    },
+    probes: [
+      {
+        url: "https://chatgpt.com/cdn-cgi/trace",
+        method: "GET",
+        role: "trace",
+        parse: (body) => {
+          const loc = matchLine(body, "loc");
+          return loc ? `Cloudflare LOC ${loc}` : "";
+        },
+      },
+      { url: "https://chatgpt.com/", method: "HEAD", role: "page" },
+    ],
   },
   {
     key: "claude",
     name: "Claude",
     probes: [
-      { url: "https://claude.ai/login", role: "page" },
-      { url: "https://claude.ai/api/organizations", role: "auth" },
-      { url: "https://claude.ai/favicon.ico", role: "asset" },
+      { url: "https://claude.ai/", method: "HEAD", role: "page" },
+      { url: "https://claude.ai/favicon.ico", method: "HEAD", role: "asset" },
+      { url: "https://claude.ai/api/organizations", method: "HEAD", role: "auth" },
     ],
   },
   {
     key: "gemini",
     name: "Gemini",
-    url: "https://gemini.google.com/",
+    probes: [{ url: "https://gemini.google.com/", method: "HEAD", role: "page" }],
   },
   {
     key: "copilot",
     name: "Microsoft Copilot",
-    url: "https://copilot.microsoft.com/",
+    probes: [{ url: "https://copilot.microsoft.com/", method: "HEAD", role: "page" }],
   },
   {
     key: "perplexity",
     name: "Perplexity",
-    url: "https://www.perplexity.ai/",
+    probes: [{ url: "https://www.perplexity.ai/", method: "HEAD", role: "page" }],
   },
   {
     key: "grok",
     name: "Grok",
-    url: "https://grok.com/",
+    probes: [{ url: "https://grok.com/", method: "HEAD", role: "page" }],
   },
   {
     key: "meta",
     name: "Meta AI",
-    url: "https://www.meta.ai/",
+    probes: [{ url: "https://www.meta.ai/", method: "HEAD", role: "page" }],
   },
   {
     key: "poe",
     name: "Poe",
     probes: [
-      { url: "https://poe.com/", role: "page" },
-      { url: "https://poe.com/api/settings", role: "api" },
-      { url: "https://poe.com/favicon.ico", role: "asset" },
+      { url: "https://poe.com/", method: "HEAD", role: "page" },
+      { url: "https://poe.com/favicon.ico", method: "HEAD", role: "asset" },
+      { url: "https://poe.com/api/settings", method: "HEAD", role: "api" },
     ],
   },
   {
     key: "huggingface",
     name: "Hugging Face",
-    url: "https://huggingface.co/",
+    probes: [{ url: "https://huggingface.co/", method: "HEAD", role: "page" }],
   },
 ];
 
@@ -112,6 +119,7 @@ function getNodeInfo(ms) {
   const endpoints = [
     {
       url: "https://www.cloudflare.com/cdn-cgi/trace",
+      type: "trace",
       parse: (body) => {
         const lines = parseTrace(body);
         return {
@@ -125,7 +133,20 @@ function getNodeInfo(ms) {
       },
     },
     {
+      url: "https://api.ipify.org?format=json",
+      type: "json",
+      parse: (data) => ({
+        ip: data.ip,
+        country: "",
+        region: "",
+        city: "",
+        asn: "",
+        org: "ipify",
+      }),
+    },
+    {
       url: "https://ipwho.is/",
+      type: "json",
       parse: (data) => ({
         ip: data.ip,
         country: data.country,
@@ -137,6 +158,7 @@ function getNodeInfo(ms) {
     },
     {
       url: "https://ipapi.co/json/",
+      type: "json",
       parse: (data) => ({
         ip: data.ip,
         country: data.country_name || data.country,
@@ -148,6 +170,7 @@ function getNodeInfo(ms) {
     },
     {
       url: "https://api.ip.sb/geoip",
+      type: "json",
       parse: (data) => ({
         ip: data.ip,
         country: data.country,
@@ -159,6 +182,7 @@ function getNodeInfo(ms) {
     },
     {
       url: "https://ipinfo.io/json",
+      type: "json",
       parse: (data) => ({
         ip: data.ip,
         country: data.country,
@@ -172,8 +196,11 @@ function getNodeInfo(ms) {
 
   return endpoints.reduce((chain, endpoint) => {
     return chain.catch(() => {
-      return httpGet(endpoint.url, ms).then(({ body }) => {
-        const parsed = endpoint.parse(endpoint.url.includes("cdn-cgi/trace") ? body : JSON.parse(body || "{}"));
+      return httpRequest(endpoint.url, ms, { method: "GET", accept: "application/json,text/plain,*/*" }).then(({ body, status }) => {
+        if (status < 200 || status >= 400) {
+          throw new Error(`HTTP ${status}`);
+        }
+        const parsed = endpoint.parse(endpoint.type === "json" ? parseJsonBody(body) : body);
         if (!parsed || !parsed.ip) {
           throw new Error("empty IP metadata");
         }
@@ -185,39 +212,31 @@ function getNodeInfo(ms) {
 
 async function probeService(service, ms) {
   const startedAt = Date.now();
-  const probes = service.probes || [{ url: service.url, role: "page" }];
+  const probes = service.probes || [{ url: service.url, method: "HEAD", role: "page" }];
   const attempts = [];
 
   for (const probe of probes) {
     try {
-      const response = await httpGet(probe.url, ms);
+      const response = await httpRequest(probe.url, ms, { method: probe.method || "HEAD" });
       const status = Number(response.status || 0);
       const latency = Date.now() - startedAt;
-      const detail = probe.parse ? probe.parse(response.body || "") : service.parse ? service.parse(response.body || "") : "";
-      const attempt = { probe, status, latency, detail };
+      const headerDetail = inspectResponseHeaders(response.headers);
+      const bodyDetail = probe.parse ? probe.parse(response.body || "") : service.parse ? service.parse(response.body || "") : "";
+      const detail = joinDetails(bodyDetail, headerDetail);
+      const verdict = classifyStatus(status, response.headers);
+      const attempt = { probe, status, latency, detail, verdict };
       attempts.push(attempt);
 
-      if (status >= 200 && status < 400) {
-        const primaryBlocked = attempts.find((item) => item.probe.role === "page" && [403, 429, 451].includes(item.status));
+      if (verdict.level === "ok") {
+        const primaryBlocked = attempts.find((item) => item.probe.role === "page" && item.verdict && item.verdict.level === "warn");
+        const authLabel = status === 401 ? "可连接(需登录)" : "可连接";
         return {
           ...service,
           status,
           latency,
-          detail: joinDetails(detail, primaryBlocked ? `主页 ${statusLabel(primaryBlocked.status)}` : ""),
+          detail: joinDetails(detail, primaryBlocked ? `主页 ${primaryBlocked.verdict.label}` : ""),
           level: "ok",
-          label: primaryBlocked ? "可连接(网页风控)" : "可连接",
-        };
-      }
-
-      if (status === 401 && probe.role === "auth") {
-        const primaryBlocked = attempts.find((item) => item.probe.role === "page" && [403, 429, 451].includes(item.status));
-        return {
-          ...service,
-          status,
-          latency,
-          detail: joinDetails(detail, "认证接口可达", primaryBlocked ? `主页 ${statusLabel(primaryBlocked.status)}` : ""),
-          level: "ok",
-          label: primaryBlocked ? "可连接(网页风控)" : "可连接(需登录)",
+          label: primaryBlocked ? "可连接(网页风控)" : authLabel,
         };
       }
     } catch (error) {
@@ -225,15 +244,17 @@ async function probeService(service, ms) {
     }
   }
 
-  const best = attempts.find((item) => [401, 403, 407, 429, 451].includes(item.status)) || attempts[attempts.length - 1];
-  if (best && [401, 403, 407, 429, 451].includes(best.status)) {
+  const best = attempts.find((item) => item.verdict && item.verdict.level === "warn") ||
+    attempts.find((item) => item.verdict && item.verdict.level === "fail") ||
+    attempts[attempts.length - 1];
+  if (best && best.verdict && best.verdict.level === "warn") {
     return {
       ...service,
       status: best.status,
       latency: best.latency,
-      detail: summarizeAttempts(attempts),
+      detail: joinDetails(best.detail, summarizeAttempts(attempts)),
       level: "warn",
-      label: statusLabel(best.status),
+      label: best.verdict.label,
     };
   }
 
@@ -241,29 +262,43 @@ async function probeService(service, ms) {
     ...service,
     status: best ? best.status : 0,
     latency: best ? best.latency : Date.now() - startedAt,
-    detail: summarizeAttempts(attempts),
+    detail: joinDetails(best && best.detail, summarizeAttempts(attempts)),
     level: "fail",
-    label: "连接失败",
+    label: best && best.verdict ? best.verdict.label : "连接失败",
   };
 }
 
-function httpGet(url, ms) {
+function httpRequest(url, ms, options) {
+  const method = String((options && options.method) || "GET").toUpperCase();
+  const clientMethod = method === "HEAD" && typeof $httpClient !== "undefined" && typeof $httpClient.head === "function" ? "head" : "get";
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("timeout")), ms);
-    $httpClient.get({
+    const request = {
       url,
+      method,
       timeout: ms / 1000,
+      "auto-redirect": true,
       headers: {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-        Accept: "text/html,application/json,image/avif,image/webp,image/apng,*/*",
+        Accept: options && options.accept ? options.accept : "text/html,application/json,image/avif,image/webp,image/apng,*/*",
+        "Accept-Encoding": "identity",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Cache-Control": "no-cache",
+        "Sec-Fetch-Dest": method === "HEAD" ? "document" : "empty",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
       },
-    }, (error, response, body) => {
+    };
+
+    $httpClient[clientMethod](request, (error, response, body) => {
       clearTimeout(timer);
       if (error) {
         reject(error);
         return;
+      }
+      if (args.debug === "1") {
+        console.log(`${method} ${url} -> ${response && (response.status || response.statusCode)}`);
+        console.log(JSON.stringify(response && response.headers ? response.headers : {}));
       }
       resolve({
         status: response && response.status ? response.status : response && response.statusCode,
@@ -298,13 +333,17 @@ function formatResult(result) {
 
 function statusLabel(status) {
   const labels = {
-    401: "需登录",
-    403: "受限/风控",
+    301: "重定向",
+    302: "重定向",
+    307: "重定向",
+    308: "重定向",
+    401: "可达/需登录",
+    403: "WAF/浏览器验证",
     407: "代理认证失败",
-    429: "请求过频",
+    429: "可达/请求过频",
     451: "地区受限",
   };
-  return labels[status] || "受限";
+  return labels[status] || "";
 }
 
 function parseArgument(argument) {
@@ -332,13 +371,77 @@ function parseTrace(body) {
   }, {});
 }
 
+function parseJsonBody(body) {
+  const value = String(body || "").trim();
+  if (!value || (value[0] !== "{" && value[0] !== "[")) {
+    throw new Error(`not JSON: ${trim(value, 24)}`);
+  }
+  return JSON.parse(value);
+}
+
+function classifyStatus(status, headers) {
+  if (status >= 200 && status < 400) {
+    return { level: "ok", label: statusLabel(status) || "可连接" };
+  }
+
+  if (status === 401) {
+    return { level: "ok", label: statusLabel(status) };
+  }
+
+  if (status === 403) {
+    return { level: "warn", label: isCloudflareChallenge(headers) ? "Cloudflare 验证" : statusLabel(status) };
+  }
+
+  if (status === 429) {
+    return { level: "warn", label: statusLabel(status) };
+  }
+
+  if (status === 451) {
+    return { level: "fail", label: statusLabel(status) };
+  }
+
+  if (status === 407) {
+    return { level: "fail", label: statusLabel(status) };
+  }
+
+  return { level: "fail", label: status ? "不可用" : "连接失败" };
+}
+
+function inspectResponseHeaders(headers) {
+  const normalized = normalizeHeaders(headers);
+  if (normalized["cf-mitigated"]) {
+    return `CF ${normalized["cf-mitigated"]}`;
+  }
+  if (normalized["cf-ray"] && normalized.server && normalized.server.indexOf("cloudflare") !== -1) {
+    return "Cloudflare";
+  }
+  return "";
+}
+
+function isCloudflareChallenge(headers) {
+  const normalized = normalizeHeaders(headers);
+  return Boolean(
+    normalized["cf-mitigated"] ||
+    normalized["cf-chl-out"] ||
+    normalized["cf-ray"] ||
+    (normalized.server && normalized.server.indexOf("cloudflare") !== -1)
+  );
+}
+
+function normalizeHeaders(headers) {
+  return Object.keys(headers || {}).reduce((result, key) => {
+    result[String(key).toLowerCase()] = String(headers[key]).toLowerCase();
+    return result;
+  }, {});
+}
+
 function joinDetails() {
   return Array.prototype.slice.call(arguments).filter(Boolean).join(" / ");
 }
 
 function summarizeAttempts(attempts) {
   return attempts
-    .map((item) => `${item.probe.role || "probe"}:${item.status || "失败"}`)
+    .map((item) => `${item.probe.role || "probe"}:${item.probe.method || "HEAD"}:${item.status || "失败"}`)
     .join(" ");
 }
 
