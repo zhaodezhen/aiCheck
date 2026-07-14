@@ -1,0 +1,9 @@
+#!name=通用AI检测
+#!desc=检测当前 Surge 出口节点的 IP/地区/ASN，并检查常用海外 AI 服务可访问性。
+#!homepage=https://github.com/viewer12/OverseasAI.list
+
+[Panel]
+通用AI检测 = script-name=通用AI检测,update-interval=600
+
+[Script]
+通用AI检测 = type=generic,timeout=30,script-path=https://raw.githubusercontent.com/zhaodezhen/aiCheck/master/Surge/universal-ai-check.js,argument=icon=sparkles&icon-color=#22a06b
