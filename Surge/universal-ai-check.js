@@ -20,7 +20,11 @@ const SERVICES = [
   {
     key: "claude",
     name: "Claude",
-    url: "https://claude.ai/login",
+    probes: [
+      { url: "https://claude.ai/login", role: "page" },
+      { url: "https://claude.ai/api/organizations", role: "auth" },
+      { url: "https://claude.ai/favicon.ico", role: "asset" },
+    ],
   },
   {
     key: "gemini",
@@ -50,7 +54,11 @@ const SERVICES = [
   {
     key: "poe",
     name: "Poe",
-    url: "https://poe.com/",
+    probes: [
+      { url: "https://poe.com/", role: "page" },
+      { url: "https://poe.com/api/settings", role: "api" },
+      { url: "https://poe.com/favicon.ico", role: "asset" },
+    ],
   },
   {
     key: "huggingface",
@@ -79,10 +87,13 @@ async function main() {
   ]);
 
   const okCount = results.filter((item) => item.level === "ok").length;
+  const warnCount = results.filter((item) => item.level === "warn").length;
   const title = `通用AI检测 ${okCount}/${results.length}`;
   const iconColor = okCount === results.length ? "#22a06b" : okCount ? "#f5a524" : "#d93025";
   const lines = [
     formatNodeInfo(nodeInfo),
+    "",
+    `服务: ${okCount} 可连接 / ${warnCount} 需确认 / ${results.length - okCount - warnCount} 失败`,
     "",
     ...results.map(formatResult),
     "",
@@ -99,6 +110,31 @@ async function main() {
 
 function getNodeInfo(ms) {
   const endpoints = [
+    {
+      url: "https://www.cloudflare.com/cdn-cgi/trace",
+      parse: (body) => {
+        const lines = parseTrace(body);
+        return {
+          ip: lines.ip,
+          country: lines.loc,
+          region: "",
+          city: "",
+          asn: "",
+          org: "Cloudflare Trace",
+        };
+      },
+    },
+    {
+      url: "https://ipwho.is/",
+      parse: (data) => ({
+        ip: data.ip,
+        country: data.country,
+        region: data.region,
+        city: data.city,
+        asn: data.connection && data.connection.asn ? `AS${data.connection.asn}` : "",
+        org: data.connection && data.connection.org,
+      }),
+    },
     {
       url: "https://ipapi.co/json/",
       parse: (data) => ({
@@ -136,38 +172,79 @@ function getNodeInfo(ms) {
 
   return endpoints.reduce((chain, endpoint) => {
     return chain.catch(() => {
-      return httpGet(endpoint.url, ms).then(({ body }) => endpoint.parse(JSON.parse(body || "{}")));
+      return httpGet(endpoint.url, ms).then(({ body }) => {
+        const parsed = endpoint.parse(endpoint.url.includes("cdn-cgi/trace") ? body : JSON.parse(body || "{}"));
+        if (!parsed || !parsed.ip) {
+          throw new Error("empty IP metadata");
+        }
+        return parsed;
+      });
     });
   }, Promise.reject(new Error("start"))).catch((error) => ({ error: error.message || String(error) }));
 }
 
 async function probeService(service, ms) {
   const startedAt = Date.now();
-  try {
-    const response = await httpGet(service.url, ms);
-    const status = Number(response.status || 0);
-    const latency = Date.now() - startedAt;
-    const detail = service.parse ? service.parse(response.body || "") : "";
+  const probes = service.probes || [{ url: service.url, role: "page" }];
+  const attempts = [];
 
-    if (status >= 200 && status < 400) {
-      return { ...service, status, latency, detail, level: "ok", label: "可访问" };
+  for (const probe of probes) {
+    try {
+      const response = await httpGet(probe.url, ms);
+      const status = Number(response.status || 0);
+      const latency = Date.now() - startedAt;
+      const detail = probe.parse ? probe.parse(response.body || "") : service.parse ? service.parse(response.body || "") : "";
+      const attempt = { probe, status, latency, detail };
+      attempts.push(attempt);
+
+      if (status >= 200 && status < 400) {
+        const primaryBlocked = attempts.find((item) => item.probe.role === "page" && [403, 429, 451].includes(item.status));
+        return {
+          ...service,
+          status,
+          latency,
+          detail: joinDetails(detail, primaryBlocked ? `主页 ${statusLabel(primaryBlocked.status)}` : ""),
+          level: "ok",
+          label: primaryBlocked ? "可连接(网页风控)" : "可连接",
+        };
+      }
+
+      if (status === 401 && probe.role === "auth") {
+        const primaryBlocked = attempts.find((item) => item.probe.role === "page" && [403, 429, 451].includes(item.status));
+        return {
+          ...service,
+          status,
+          latency,
+          detail: joinDetails(detail, "认证接口可达", primaryBlocked ? `主页 ${statusLabel(primaryBlocked.status)}` : ""),
+          level: "ok",
+          label: primaryBlocked ? "可连接(网页风控)" : "可连接(需登录)",
+        };
+      }
+    } catch (error) {
+      attempts.push({ probe, status: 0, latency: Date.now() - startedAt, detail: error.message || String(error) });
     }
+  }
 
-    if ([401, 403, 407, 429, 451].includes(status)) {
-      return { ...service, status, latency, detail, level: "warn", label: statusLabel(status) };
-    }
-
-    return { ...service, status, latency, detail, level: "fail", label: "不可用" };
-  } catch (error) {
+  const best = attempts.find((item) => [401, 403, 407, 429, 451].includes(item.status)) || attempts[attempts.length - 1];
+  if (best && [401, 403, 407, 429, 451].includes(best.status)) {
     return {
       ...service,
-      status: 0,
-      latency: Date.now() - startedAt,
-      detail: error.message || String(error),
-      level: "fail",
-      label: "连接失败",
+      status: best.status,
+      latency: best.latency,
+      detail: summarizeAttempts(attempts),
+      level: "warn",
+      label: statusLabel(best.status),
     };
   }
+
+  return {
+    ...service,
+    status: best ? best.status : 0,
+    latency: best ? best.latency : Date.now() - startedAt,
+    detail: summarizeAttempts(attempts),
+    level: "fail",
+    label: "连接失败",
+  };
 }
 
 function httpGet(url, ms) {
@@ -178,7 +255,9 @@ function httpGet(url, ms) {
       timeout: ms / 1000,
       headers: {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-        Accept: "text/html,application/json,text/plain,*/*",
+        Accept: "text/html,application/json,image/avif,image/webp,image/apng,*/*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Cache-Control": "no-cache",
       },
     }, (error, response, body) => {
       clearTimeout(timer);
@@ -197,23 +276,24 @@ function httpGet(url, ms) {
 
 function formatNodeInfo(info) {
   if (!info || info.error) {
-    return `节点: 信息获取失败${info && info.error ? ` (${info.error})` : ""}`;
+    return `出口节点\nIP: 未知\n信息: 获取失败${info && info.error ? ` (${info.error})` : ""}`;
   }
 
   const location = [info.country, info.region, info.city].filter(Boolean).join(" / ");
   const network = [info.asn, info.org].filter(Boolean).join(" ");
   return [
-    `节点: ${info.ip || "未知 IP"}`,
-    location ? `地区: ${location}` : "",
+    "出口节点",
+    `IP: ${info.ip || "未知"}`,
+    location ? `地区: ${location}` : "地区: 未知",
     network ? `网络: ${network}` : "",
   ].filter(Boolean).join("\n");
 }
 
 function formatResult(result) {
-  const mark = result.level === "ok" ? "✅" : result.level === "warn" ? "⚠️" : "❌";
+  const mark = result.level === "ok" ? "✓" : result.level === "warn" ? "!" : "×";
   const status = result.status ? `HTTP ${result.status}` : "无响应";
   const detail = result.detail ? ` · ${trim(result.detail, 36)}` : "";
-  return `${mark} ${result.name}: ${result.label} · ${status} · ${result.latency} ms${detail}`;
+  return `${mark} ${result.name}\n  ${result.label} · ${status} · ${result.latency} ms${detail}`;
 }
 
 function statusLabel(status) {
@@ -241,6 +321,25 @@ function parseArgument(argument) {
 function matchLine(body, key) {
   const found = String(body || "").match(new RegExp(`(?:^|\\n)${key}=([^\\n]+)`));
   return found ? found[1].trim() : "";
+}
+
+function parseTrace(body) {
+  return String(body || "").split("\n").reduce((result, line) => {
+    const index = line.indexOf("=");
+    if (index === -1) return result;
+    result[line.slice(0, index)] = line.slice(index + 1).trim();
+    return result;
+  }, {});
+}
+
+function joinDetails() {
+  return Array.prototype.slice.call(arguments).filter(Boolean).join(" / ");
+}
+
+function summarizeAttempts(attempts) {
+  return attempts
+    .map((item) => `${item.probe.role || "probe"}:${item.status || "失败"}`)
+    .join(" ");
 }
 
 function trim(text, maxLength) {
